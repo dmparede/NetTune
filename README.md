@@ -101,9 +101,15 @@ Open PowerShell (no need for admin, it asks) and paste:
 irm https://dmparede.github.io/NetTune/run.ps1 | iex
 ```
 
-It asks for administrator rights, downloads `NetTune.ps1` and `NetTune.cmd` from the [latest release](https://github.com/dmparede/NetTune/releases/latest) to **`%ProgramFiles%\NetTune`** (a folder only administrators can write to, because NetTune runs elevated from it), checks their SHA256 against the release's `SHA256SUMS.txt` (if they don't match, it stops and runs nothing) and opens NetTune. The next time it only downloads what changed. The folder is fixed because the backups, the logs and the scheduled tasks live there: don't delete it before a Revert. If you say no to the administrator prompt, it only opens a copy that is already installed and up to date.
+It asks for administrator rights, downloads `NetTune.ps1` and `NetTune.cmd` from the [latest release](https://github.com/dmparede/NetTune/releases/latest) to **`%ProgramFiles%\NetTune`** (a folder only administrators can write to, because NetTune runs elevated from it), checks their SHA256 against the release's `SHA256SUMS.txt` (if they don't match, it stops and runs nothing) and opens the window (the menu, if the window can't open). The next time it only downloads what changed. The folder is fixed because the backups, the logs and the scheduled tasks live there: don't delete it before a Revert. If you say no to the administrator prompt, it only opens a copy that is already installed and up to date (Test and the dry run work, without saving a log).
 
 Running code straight from the internet is a matter of trust: [read run.ps1 first](https://dmparede.github.io/NetTune/run.ps1) ([source](docs/run.ps1)). The SHA256 catches damaged or mismatched downloads; since both come from the same release, it can't protect you if the GitHub account itself were compromised.
+
+### The window
+
+`NetTune.ps1 -Gui` (or option 6 of `NetTune.cmd`; the one-liner opens it by itself) opens a window with Test, Dry run, Apply and Revert, the `-NoTcp`, `-NoMtu` and DNS options, the output in real time and buttons for the logs and backups folders. Without admin, Apply and Revert offer to open it again as administrator.
+
+It has no logic of its own: it runs `NetTune.ps1` in another process and shows its output. You can stop a run by closing the window until the first change is made. After that Apply and Revert have to finish, because stopping halfway could leave you without a backup. If Apply needs a restart, it asks when it ends.
 
 ### The easy way: double-click NetTune.cmd
 
@@ -116,6 +122,7 @@ Running code straight from the internet is a matter of trust: [read run.ps1 firs
   3  Apply           back up, apply the tweaks, measure again
   4  Revert          undo everything from the latest backup
   5  Advanced        Apply with -NoTcp / -NoMtu / -Dns Keep
+  6  Window          open the visual interface
   0  Exit
 ```
 
@@ -156,6 +163,7 @@ Other options:
 - `-NoTcp`: skips the TCP Optimizer-style tweaks (TCP globals, offloads, registry, Nagle).
 - `-NoMtu`: skips the MTU test (and setting the MTU).
 - `-BackupFile .\backups\backup-XXXX.json`: picks a specific backup for Revert.
+- `-Gui`: opens the window.
 - `-Ascii`: uses only ASCII characters on screen, if your console shows boxes instead of `✓ ─ ╭`. Not needed in Windows Terminal (the Windows 11 default).
 
 Full help: `Get-Help .\NetTune.ps1 -Full`.
@@ -169,14 +177,14 @@ During Apply, the connection drops for a few seconds while the adapters restart.
 If you answer **y** to `Restart now?`, Apply first:
 
 1. saves `logs\pending-after-restart.json` with the "before" test results, the servers it used, the backup file, the date and time, and the network: adapter, network profile name (`Get-NetConnectionProfile`) and gateway IP;
-2. registers a **one-time** scheduled task, `\NetTune\NetTune after restart`: at **your** next logon, highest rights (no UAC prompt), interactive (the window shows up), also on battery. It runs `powershell.exe -NoProfile -NoExit -ExecutionPolicy Bypass -File "...\NetTune.ps1" -Mode Test -AfterRestart` from the script's folder;
+2. registers a **one-time** scheduled task, `\NetTune\NetTune after restart`: at **your** next logon, highest rights (no UAC prompt), interactive (the window shows up), also on battery. If Apply ran in the window, it opens the window and runs the test there (`conhost.exe --headless powershell.exe ... -Gui -AfterRestart`, so no console shows up). If it ran in the console or the menu, it opens a console with a black background (`conhost.exe powershell.exe -NoProfile -NoExit ... -Mode Test -AfterRestart`). Both from the script's folder;
 3. restarts.
 
 When you log in, NetTune opens by itself and:
 
 - **deletes the scheduled task first**, so it runs only once even if something fails;
 - waits for the network (the router answering, up to 2 minutes);
-- counts down **90 s** so the programs that start with Windows settle down. **Press any key to start right away**;
+- counts down **90 s** so the programs that start with Windows settle down. **Press any key to start right away** (in the window, "Start now");
 - checks that it is **the same network** as Apply. If not, it warns in a red box that the comparison is not valid, and tests anyway;
 - shows **CURRENT STATE**, to confirm everything is `✓`, runs the full connection test on the same servers, and shows **Before vs after** against the saved "before". This one **does** include the registry values;
 - deletes `pending-after-restart.json`.
@@ -228,8 +236,8 @@ By default (`-Dns Auto`), Test and Apply modes test **Cloudflare**, **Google**, 
 - **How it measures:** the script sends DNS queries straight to each server (UDP, port 53), bypassing the Windows cache. 10 domains you use while gaming (Epic, Steam, Battle.net, Ubisoft, Xbox, Discord, Twitch...) × 3 rounds, plus 5 random names that force the server to ask the domain itself. Servers are interleaved, so they all get the same network conditions.
 - **Columns:** *Median* is the usual response time (cached), *Uncached* is the first time a name is requested, *Fails* are the queries with no answer. The chosen one gets a `★`.
 - **The router does not count.** If your DNS is the router (for example `192.168.1.254`) or another local network IP, it only forwards to your ISP's DNS. It answers in ~1 ms because it caches on the local network, but that is not comparable with a real DNS. It appears in the table only as a reference ("local cache, ignored").
-- **How it chooses:** score = 70% median + 30% uncached, only among public DNS servers with up to 10% failures. Differences up to **5 ms (or 20%)** count as a tie, because the same server varies that much between runs. On a tie it prefers **Cloudflare**, then Google (Quad9 and OpenDNS filter domains).
-- **When it switches:** if your DNS is the router or your ISP's, it switches to the chosen one. If you already use a public DNS, it only switches if the other one is better by more than the tie margin.
+- **How it chooses:** score = 70% median + 30% uncached, only among public DNS servers with up to 10% failures. Differences up to **5 ms (or 20%, whichever is larger)** count as a tie, because the same server varies that much between runs. On a tie it prefers **Cloudflare**, then Google (Quad9 and OpenDNS filter domains).
+- **When it switches:** only if the new one beats the DNS you use by more than that margin, **twice**: before switching, the two finalists are measured again, with twice the uncached queries, and the second measurement has to confirm it. This also applies to a public DNS from your ISP. If your DNS is the router, it can't be compared, so the two finalists are the two best public ones.
 - **How it applies:** on each adapter, **IPv4 and IPv6 separately**, set by hand (`netsh`, by adapter index). Then it reads each family back and only shows `✓` if it was really applied. If IPv6 is disabled on the adapter, it only sets IPv4.
 - **IPv4 already Cloudflare, IPv6 not:** when you keep Cloudflare but the IPv6 DNS is still automatic (router / ISP), Apply also sets the Cloudflare IPv6 (`2606:4700:4700::1111`, `2606:4700:4700::1001`) on the adapters whose IPv4 is Cloudflare, with the same backup and Revert.
 - **Backup and Revert:** the old DNS of each family is stored in the backup. A static DNS is read from `NameServer` or, on Wi-Fi, from `ProfileNameServer` (Wi-Fi keeps a static DNS per network), so Revert puts back a static DNS instead of switching to automatic.
@@ -268,6 +276,7 @@ For each service, the script first runs a quick test on every region (in paralle
 
 Notes:
 
+- **Azure:** measured on Microsoft's own endpoint in each region (`<region>.api.cognitive.microsoft.com`; if that name doesn't resolve, `<region>.livediagnostics.monitor.azure.com`). If no name resolves, the row says "names not found (DNS)" and "not measured" instead of 100% loss.
 - **`tcp` in the Server column:** Azure blocks ping, so on those servers the TCP connect time (port 443) is measured. A TCP handshake takes almost exactly one round trip, so the numbers are comparable with ping.
 - **It is a reference, not the exact in-game ping.** In-game ping depends on the specific match server. But if the closest region already shows spikes or loss here, the game will too.
 - **Riot (Valorant, LoL)** is left out: their public ping IPs no longer respond.
@@ -289,6 +298,14 @@ Both folders are in `.gitignore`, because they are specific to each PC.
 - Built for PowerShell 5.1 (the one that ships with Windows). It also runs on PowerShell 7.
 
 ## Changelog
+
+### 1.8.0
+
+- **Run it with one command**: `irm https://dmparede.github.io/NetTune/run.ps1 | iex` downloads the latest release to `%ProgramFiles%\NetTune`, checks the SHA256 and opens it. Releases now include `SHA256SUMS.txt`.
+- **A window** (`-Gui`, WPF, no dependencies): Test, Dry run, Apply and Revert with options, output in real time and the restart question. Also option 6 of `NetTune.cmd`.
+- **Microsoft / Xbox (and Azure in Ubisoft) measured again:** the third-party storage accounts used to measure Azure no longer exist. NetTune now uses Microsoft's own regional endpoints, with a second one as a fallback, and no longer shows "100% loss" when there was no server to measure.
+- **DNS choice without flip-flopping:** it only switches when the new DNS is clearly better than the current one in two measurements (the two finalists are measured again before deciding).
+- **The test after the restart opens where Apply ran:** in the window, with the countdown and a "Start now" button, or in a console with a black background instead of the classic blue one.
 
 ### 1.7.1
 

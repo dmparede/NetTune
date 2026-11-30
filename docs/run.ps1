@@ -81,6 +81,14 @@
             Write-Host "  SHA256 checked. NetTune is in $dir" -ForegroundColor Green
         }
 
+        # The window; if it cannot open, the menu. The handle is read now or ExitCode would be empty.
+        Write-Host '  Opening the window...'
+        $p = Start-Process $ps -WindowStyle Hidden -PassThru -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $dir 'NetTune.ps1') + '" -Gui')
+        [void]$p.Handle
+        $p.WaitForExit()
+        if ($p.ExitCode -eq 0) { return }
+        Write-Host "  The window failed (code $($p.ExitCode)): opening the menu." -ForegroundColor Yellow
+
         # /elevated: the UAC question was already asked above.
         & (Join-Path $dir 'NetTune.cmd') /elevated
     } catch {

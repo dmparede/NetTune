@@ -73,6 +73,17 @@
 .PARAMETER Ascii
     Uses only ASCII characters on screen (for old consoles without a Unicode font).
 
+.PARAMETER Gui
+    Opens the window (WPF) instead of running in the console.
+
+.PARAMETER FromGui
+    Used by the window when it runs this script: questions are asked and answered through
+    stdout/stdin. You do not need to use it yourself.
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\NetTune.ps1 -Gui
+    Opens the window.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\NetTune.ps1
     Measures the connection and shows the current adapter state.
@@ -119,20 +130,35 @@ param(
     # Used by the one-time scheduled task after the restart that Apply offers.
     [switch]$AfterRestart,
 
-    [switch]$Ascii
+    [switch]$Ascii,
+
+    [switch]$Gui,
+
+    # Used by the window (-Gui) when it runs this script in another process.
+    [switch]$FromGui
 )
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
+# The console after the restart is always black, whatever its default colors.
+if ($AfterRestart -and -not $Gui -and -not $FromGui) {
+    try {
+        $Host.UI.RawUI.BackgroundColor = 'Black'
+        $Host.UI.RawUI.ForegroundColor = 'Gray'
+        $Host.PrivateData.ErrorBackgroundColor = 'Black'
+        Clear-Host
+    } catch { }
+}
+
 # Load the network modules now with WhatIf off: loaded later under -WhatIf, NetTCPIP prints
 # "What if: New Alias gip" while it defines its aliases.
 $savedWhatIf = $WhatIfPreference
 $WhatIfPreference = $false
-Import-Module NetAdapter, NetTCPIP, DnsClient -ErrorAction SilentlyContinue
+if (-not $Gui) { Import-Module NetAdapter, NetTCPIP, DnsClient -ErrorAction SilentlyContinue }
 $WhatIfPreference = $savedWhatIf
 
-$Version   = '1.7.1'
+$Version   = '1.8.0'
 $Root      = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $BackupDir = Join-Path $Root 'backups'
 $LogDir    = Join-Path $Root 'logs'
@@ -257,7 +283,9 @@ function New-AzureRegions([string[]]$Names) {
         eastus = 'US East'; centralus = 'US Central'; southcentralus = 'US South'; westus = 'US West'
         brazilsouth = 'Brazil'; japaneast = 'Japan'; koreacentral = 'Korea'; southeastasia = 'Singapore'; australiaeast = 'Australia'
     }
-    foreach ($n in $Names) { , @("Azure $($pt[$n])", "s8$n.blob.core.windows.net", 'tcp') }
+    # Microsoft's own regional endpoints (Azure AI services); the second name (Azure Monitor, same region)
+    # is only used if the first one no longer resolves.
+    foreach ($n in $Names) { , @("Azure $($pt[$n])", "$n.api.cognitive.microsoft.com", 'tcp', "$n.livediagnostics.monitor.azure.com") }
 }
 
 $GameServices = [ordered]@{
@@ -719,7 +747,7 @@ function Select-GameTargets {
             if ($live) { $regions = $live } else { Write-Warn2 'Steam: could not fetch the relay list, using the built-in list.' }
         }
         foreach ($r in $regions) {
-            $cands.Add([pscustomobject]@{ Key = $key; Service = $svc.Name; Region = $r[0]; Host = $r[1]; Method = $r[2]; Ip = $null; Best = $null })
+            $cands.Add([pscustomobject]@{ Key = $key; Service = $svc.Name; Region = $r[0]; Host = $r[1]; Method = $r[2]; Alt = $(if (@($r).Count -gt 3) { $r[3] } else { '' }); Ip = $null; Best = $null })
         }
     }
     if ($cands.Count -eq 0) { return @() }
@@ -728,21 +756,25 @@ function Select-GameTargets {
     # 1) Resolve every name in parallel.
     Write-Progress -Id 3 -Activity $activity -Status 'Resolving names (DNS)...' -PercentComplete 5
     Write-Status "    1/3  resolving $($cands.Count) server names..."
-    $dnsTasks = @{}
-    foreach ($c in $cands) {
-        $parsed = $null
-        if ([Net.IPAddress]::TryParse($c.Host, [ref]$parsed)) { $c.Ip = $c.Host }
-        elseif (-not $dnsTasks.ContainsKey($c.Host)) { $dnsTasks[$c.Host] = [Net.Dns]::GetHostAddressesAsync($c.Host) }
-    }
-    if ($dnsTasks.Count -gt 0) {
+    foreach ($field in 'Host', 'Alt') {
+        # Second pass: the other name of the regions whose first name did not resolve.
+        $dnsTasks = @{}
+        foreach ($c in $cands) {
+            $hostName = $c.$field
+            $parsed = $null
+            if ($c.Ip -or -not $hostName) { continue }
+            if ([Net.IPAddress]::TryParse($hostName, [ref]$parsed)) { $c.Ip = $hostName }
+            elseif (-not $dnsTasks.ContainsKey($hostName)) { $dnsTasks[$hostName] = [Net.Dns]::GetHostAddressesAsync($hostName) }
+        }
+        if ($dnsTasks.Count -eq 0) { continue }
         try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($dnsTasks.Values), 5000) } catch { }
-    }
-    foreach ($c in $cands) {
-        if ($c.Ip) { continue }
-        $t = $dnsTasks[$c.Host]
-        if ($t -and $t.Status -eq 'RanToCompletion') {
-            $v4 = @($t.Result) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
-            if ($v4) { $c.Ip = $v4.IPAddressToString }
+        foreach ($c in $cands) {
+            if ($c.Ip -or -not $c.$field) { continue }
+            $t = $dnsTasks[$c.$field]
+            if ($t -and $t.Status -eq 'RanToCompletion') {
+                $v4 = @($t.Result) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
+                if ($v4) { $c.Ip = $v4.IPAddressToString }
+            }
         }
     }
 
@@ -797,7 +829,9 @@ function Select-GameTargets {
         if ($winner) {
             New-Target $winner.Service $winner.Ip 'game' $winner.Method $winner.Region
         } else {
-            New-Target $mine[0].Service '' 'game' 'icmp' 'no region responded'
+            # Different problems: no name resolved (nothing was measured) or nobody answered.
+            $why = if (@($mine | Where-Object { $_.Ip }).Count -eq 0) { 'names not found (DNS)' } else { 'no region responded' }
+            New-Target $mine[0].Service '' 'game' 'icmp' $why
         }
     }
 }
@@ -939,6 +973,12 @@ function Write-ResultRow($R) {
 
     if ($null -eq $R.Media) {
         Write-Seg ('-'.PadLeft(5) + '-'.PadLeft(8) + '-'.PadLeft(7) + '-'.PadLeft(8) + '-'.PadLeft(7)) DarkGray
+        if (-not $R.Host) {
+            # No server to measure: that is not packet loss.
+            Write-Seg '-'.PadLeft(8) DarkGray
+            Write-Host "    $($G.Warn) not measured" -ForegroundColor Yellow
+            return
+        }
         Write-Seg '100%'.PadLeft(8) Red
         Write-Host "    $($G.Bad) no response" -ForegroundColor Red
         return
@@ -1204,6 +1244,64 @@ function Set-AdapterDnsFamily($Adapter, [string]$Family, [string[]]$Servers) {
     return @(Get-AdapterDnsList $Adapter.ifIndex $Family)
 }
 
+function New-DnsRow([string]$Label, [string]$Ip, $Preset, [bool]$IsCurrent, [bool]$IsLocal) {
+    [pscustomobject]@{ Label = $Label; Ip = $Ip; Preset = $Preset; IsCurrent = $IsCurrent; IsLocal = $IsLocal
+        Times = (New-Object System.Collections.Generic.List[double]); Uncached = (New-Object System.Collections.Generic.List[double])
+        Fails = 0; Total = 0; Median = $null; UncMedian = $null; FailPct = 100.0; Dead = $false; Score = $null }
+}
+
+function Measure-DnsRows($Rows, [int]$Rounds, [int]$UncachedCount, [string]$Activity) {
+    # Servers are interleaved on every query, so they all get the same network conditions.
+    $totalQ = $Rows.Count * ($DnsTestDomains.Count * $Rounds + $UncachedCount)
+    $done = 0
+    try {
+        for ($round = 1; $round -le $Rounds; $round++) {
+            foreach ($d in $DnsTestDomains) {
+                foreach ($r in $Rows) {
+                    $done++
+                    if ($r.Dead) { continue }
+                    if ($done % 4 -eq 0) { Write-Progress -Id 4 -Activity $Activity -Status "Round $round/$Rounds  $($G.Dot)  $d" -PercentComplete ([int](100 * $done / $totalQ)) }
+                    $res = Measure-DnsQuery $r.Ip $d
+                    $r.Total++
+                    if ($res -and ($res.RCode -eq 0 -or $res.RCode -eq 3)) { $r.Times.Add($res.Ms) } else { $r.Fails++ }
+                    # 3 failures without a single answer: the server cannot be reached (or the network blocks it). No point waiting.
+                    if ($r.Times.Count -eq 0 -and $r.Fails -ge 3) { $r.Dead = $true }
+                }
+            }
+        }
+        # Uncached: random names force the server to ask the domain's own servers.
+        for ($u = 1; $u -le $UncachedCount; $u++) {
+            foreach ($r in $Rows) {
+                $done++
+                if ($r.Dead) { continue }
+                Write-Progress -Id 4 -Activity $Activity -Status 'Uncached queries...' -PercentComplete ([int](100 * $done / $totalQ))
+                $name = 'nt' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.google.com'
+                $res = Measure-DnsQuery $r.Ip $name 2500
+                $r.Total++
+                if ($res -and ($res.RCode -eq 0 -or $res.RCode -eq 3)) { $r.Uncached.Add($res.Ms) } else { $r.Fails++ }
+            }
+        }
+    } finally {
+        Write-Progress -Id 4 -Activity $Activity -Completed
+    }
+
+    # Score: 70% usual response + 30% uncached.
+    foreach ($r in $Rows) {
+        $r.Median    = Get-Median $r.Times.ToArray()
+        $r.UncMedian = Get-Median $r.Uncached.ToArray()
+        $r.FailPct   = if ($r.Total -gt 0) { [math]::Round(100.0 * $r.Fails / $r.Total, 1) } else { 100.0 }
+        if ($null -ne $r.Median) {
+            $unc = if ($null -ne $r.UncMedian) { $r.UncMedian } else { $r.Median }
+            $r.Score = 0.7 * $r.Median + 0.3 * $unc
+        }
+    }
+}
+
+function Get-DnsMargin([double]$Score) {
+    # Below 5 ms (or 20%) the difference is noise: the same server varies that much between runs.
+    return [math]::Max(5, 0.2 * $Score)
+}
+
 function Invoke-DnsBenchmark {
     # Compares the public DNS servers (and the current one, as a reference) and returns: Choice = preset to apply, or $null.
     Write-Title 'DNS test'
@@ -1222,16 +1320,12 @@ function Invoke-DnsBenchmark {
                  elseif ($ip -eq $gateway) { "Current$suffix (router)" }
                  elseif ($isLocal) { "Current$suffix (local)" }
                  else { "Current$suffix (ISP)" }
-        $rows.Add([pscustomobject]@{ Label = $label; Ip = $ip; Preset = $preset; IsCurrent = $true; IsLocal = $isLocal
-            Times = (New-Object System.Collections.Generic.List[double]); Uncached = (New-Object System.Collections.Generic.List[double])
-            Fails = 0; Total = 0; Median = $null; UncMedian = $null; FailPct = 100.0; Dead = $false; Score = $null })
+        $rows.Add((New-DnsRow $label $ip $preset $true $isLocal))
     }
     foreach ($k in @('Cloudflare', 'Google', 'Quad9', 'OpenDNS')) {
         $ip = $DnsPresets[$k][0]
         if ($current -contains $ip) { continue }
-        $rows.Add([pscustomobject]@{ Label = $k; Ip = $ip; Preset = $k; IsCurrent = $false; IsLocal = $false
-            Times = (New-Object System.Collections.Generic.List[double]); Uncached = (New-Object System.Collections.Generic.List[double])
-            Fails = 0; Total = 0; Median = $null; UncMedian = $null; FailPct = 100.0; Dead = $false; Score = $null })
+        $rows.Add((New-DnsRow $k $ip $k $false $false))
     }
 
     $rounds = 3
@@ -1239,70 +1333,29 @@ function Invoke-DnsBenchmark {
     Write-Info "$($rows.Count) servers $($G.Dot) $($DnsTestDomains.Count) domains x $rounds rounds + $uncachedCount uncached queries each $($G.Dot) values in ms"
     if ($current.Count -eq 0) { Write-Warn2 'Could not read the current DNS of the connected adapter; comparing the public ones only.' }
 
-    # Servers are interleaved on every query, so they all get the same network conditions.
-    $totalQ = $rows.Count * ($DnsTestDomains.Count * $rounds + $uncachedCount)
-    $done = 0
-    try {
-        for ($round = 1; $round -le $rounds; $round++) {
-            foreach ($d in $DnsTestDomains) {
-                foreach ($r in $rows) {
-                    $done++
-                    if ($r.Dead) { continue }
-                    if ($done % 4 -eq 0) { Write-Progress -Id 4 -Activity 'DNS test' -Status "Round $round/$rounds  $($G.Dot)  $d" -PercentComplete ([int](100 * $done / $totalQ)) }
-                    $res = Measure-DnsQuery $r.Ip $d
-                    $r.Total++
-                    if ($res -and ($res.RCode -eq 0 -or $res.RCode -eq 3)) { $r.Times.Add($res.Ms) } else { $r.Fails++ }
-                    # 3 failures without a single answer: the server cannot be reached (or the network blocks it). No point waiting.
-                    if ($r.Times.Count -eq 0 -and $r.Fails -ge 3) { $r.Dead = $true }
-                }
-            }
-        }
-        # Uncached: random names force the server to ask the domain's own servers.
-        for ($u = 1; $u -le $uncachedCount; $u++) {
-            foreach ($r in $rows) {
-                $done++
-                if ($r.Dead) { continue }
-                Write-Progress -Id 4 -Activity 'DNS test' -Status 'Uncached queries...' -PercentComplete ([int](100 * $done / $totalQ))
-                $name = 'nt' + [guid]::NewGuid().ToString('N').Substring(0, 12) + '.google.com'
-                $res = Measure-DnsQuery $r.Ip $name 2500
-                $r.Total++
-                if ($res -and ($res.RCode -eq 0 -or $res.RCode -eq 3)) { $r.Uncached.Add($res.Ms) } else { $r.Fails++ }
-            }
-        }
-    } finally {
-        Write-Progress -Id 4 -Activity 'DNS test' -Completed
-    }
+    Measure-DnsRows $rows $rounds $uncachedCount 'DNS test'
 
-    foreach ($r in $rows) {
-        $r.Median    = Get-Median $r.Times.ToArray()
-        $r.UncMedian = Get-Median $r.Uncached.ToArray()
-        $r.FailPct   = if ($r.Total -gt 0) { [math]::Round(100.0 * $r.Fails / $r.Total, 1) } else { 100.0 }
-    }
-
-    # Score: 70% usual response + 30% uncached. Only reliable servers count (up to 10% failures).
-    foreach ($r in $rows) {
-        if ($null -ne $r.Median) {
-            $unc = if ($null -ne $r.UncMedian) { $r.UncMedian } else { $r.Median }
-            $r.Score = 0.7 * $r.Median + 0.3 * $unc
-        }
-    }
+    # Only reliable servers count (up to 10% failures).
     $valid = @($rows | Where-Object { $null -ne $_.Score -and $_.FailPct -le 10 })
 
     # Candidates = public DNS only (including the current one, if it already is one). The router / local
     # network cannot win: it answers from its cache in ~1 ms, which is not comparable with a real DNS.
     $cands = @($valid | Where-Object { $_.Preset })
     $winner = $null
-    $margin = 5
     if ($cands.Count -gt 0) {
         $bestScore = ($cands | Measure-Object -Property Score -Minimum).Minimum
-        # Below 5 ms (or 20%) the difference is noise: the same server varies that much between runs.
-        $margin = [math]::Max(5, 0.2 * $bestScore)
+        $margin = Get-DnsMargin $bestScore
         # On a tie prefer Cloudflare, then Google (Quad9 and OpenDNS filter domains).
         foreach ($pref in @('Cloudflare', 'Google', 'Quad9', 'OpenDNS')) {
             $w = $cands | Where-Object { $_.Preset -eq $pref -and $_.Score -le $bestScore + $margin } | Select-Object -First 1
             if ($w) { $winner = $w; break }
         }
     }
+
+    # The DNS in use, when it can be compared (a public one: a preset or the ISP's, never the router's cache).
+    $cur = @($valid | Where-Object { $_.IsCurrent -and -not $_.IsLocal }) | Sort-Object Score | Select-Object -First 1
+    # A tie with the DNS in use goes to the DNS in use: it only loses to one that is clearly better.
+    if ($winner -and $cur -and $cur.Score - $winner.Score -le (Get-DnsMargin $winner.Score)) { $winner = $cur }
 
     # Table
     Write-Host ''
@@ -1334,13 +1387,12 @@ function Invoke-DnsBenchmark {
     }
     Write-Host ''
     Write-Host "  Median = usual response (cached)  $($G.Dot)  Uncached = first time a name is requested" -ForegroundColor DarkGray
-    Write-Host '  Choice: 70% median + 30% uncached. On a tie (up to 5 ms) prefers Cloudflare, then Google.' -ForegroundColor DarkGray
+    Write-Host '  Choice: 70% median + 30% uncached. Switches only if clearly better (over 5 ms and 20%), in two measurements.' -ForegroundColor DarkGray
 
     # Decision
     $choice = $null
     $kept   = $null   # public DNS already in use and kept
     $curLocal  =@($rows | Where-Object { $_.IsCurrent -and $_.IsLocal })
-    $curPreset = @($valid | Where-Object { $_.IsCurrent -and $_.Preset }) | Sort-Object Score | Select-Object -First 1
     $publicRows = @($rows | Where-Object { $_.Preset })
     Write-Host ''
     if (-not $winner -and $publicRows.Count -gt 0 -and @($publicRows | Where-Object { $_.Dead }).Count -eq $publicRows.Count) {
@@ -1349,14 +1401,40 @@ function Invoke-DnsBenchmark {
     } elseif (-not $winner) {
         Write-Warn2 'No public DNS answered reliably (too many failures). Keeping the current one.'
     } elseif ($winner.IsCurrent) {
-        Write-Ok "You already use $($winner.Preset), the best one here. Leaving it as is."
+        Write-Ok "$($winner.Label) stays: no other DNS is clearly better (it takes more than $(Format-Num (Get-DnsMargin $winner.Score)) ms)."
         $kept = $winner.Preset
-    } elseif ($curPreset -and $curPreset.Score - $winner.Score -lt $margin) {
-        # Already on a public DNS and the difference is small: not worth switching between public ones.
-        Write-Ok "You already use $($curPreset.Preset) and $($winner.Preset) is only $(Format-Num ($curPreset.Score - $winner.Score)) ms better. Leaving it as is."
-        $kept = $curPreset.Preset
     } else {
-        $choice = $winner.Preset
+        # About to switch: measure the two finalists again before deciding, because a few slow answers
+        # can make the wrong one win. They are the challenger and the current DNS (or the runner-up,
+        # when the current one is the router and cannot be compared).
+        $rival = if ($cur) { $cur } else { @($cands | Where-Object { $_.Ip -ne $winner.Ip }) | Sort-Object Score | Select-Object -First 1 }
+        $again = $null; $rival2 = $null
+        if ($rival) {
+            $again  = New-DnsRow $winner.Label $winner.Ip $winner.Preset $false $false
+            $rival2 = New-DnsRow $rival.Label $rival.Ip $rival.Preset $rival.IsCurrent $false
+            Write-Info "Measuring the two finalists again: $($winner.Label) and $($rival.Label)..."
+            Measure-DnsRows @($again, $rival2) $rounds (2 * $uncachedCount) 'DNS test (finalists)'
+            foreach ($r in $again, $rival2) {
+                if ($null -eq $r.Score) { Write-Info "$($r.Label): no response" 4 }
+                else { Write-Info "$($r.Label): median $(Format-Num $r.Median) ms, uncached $(Format-Num $r.UncMedian) ms, fails $(Format-Num $r.FailPct)%" 4 }
+            }
+        }
+        $againOk = -not $again -or ($null -ne $again.Score -and $again.FailPct -le 10)
+        $rivalOk = $rival2 -and $null -ne $rival2.Score -and $rival2.FailPct -le 10
+        if (-not $againOk -and ($cur -or -not $rivalOk)) {
+            Write-Warn2 "$($winner.Preset) did not answer reliably the second time. Keeping the current DNS."
+            if ($cur) { $kept = $cur.Preset }
+        } elseif ($cur -and $rivalOk -and $rival2.Score - $again.Score -le (Get-DnsMargin $again.Score)) {
+            Write-Ok "$($cur.Label) stays: the second measurement did not confirm that $($winner.Preset) is clearly better ($(Format-Num ($rival2.Score - $again.Score)) ms; it takes more than $(Format-Num (Get-DnsMargin $again.Score)) ms)."
+            $kept = $cur.Preset
+        } else {
+            # Without a comparable current DNS, the runner-up wins if it is clearly better the second time.
+            if (-not $cur -and $rivalOk -and (-not $againOk -or $again.Score - $rival2.Score -gt (Get-DnsMargin $rival2.Score))) { $again = $rival2 }
+            if ($again) { $winner = $again }
+            $choice = $winner.Preset
+        }
+    }
+    if ($choice) {
         if ($curLocal.Count -gt 0) {
             $l = $curLocal[0]
             $uncText = if ($null -ne $l.UncMedian) { "$(Format-Num $l.UncMedian) ms" } else { 'no response' }
@@ -1991,11 +2069,20 @@ function Save-PendingState($Before, [string]$BackupPath) {
 
 function Register-AfterRestartTask {
     # One-time task at the next logon of this user: highest rights (no UAC prompt), interactive
-    # (the window shows up), also on battery. PowerShell stays open (-NoExit), so no time limit.
+    # (the window shows up), also on battery. No time limit: it stays open until closed.
+    # Full system paths, because it runs elevated (that also rules out wt.exe, an alias in a user folder).
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $arg = "-NoProfile -NoExit -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Mode Test -AfterRestart"
-    if ($Ascii) { $arg += ' -Ascii' }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg -WorkingDirectory $Root
+    $exe = Join-Path ([Environment]::SystemDirectory) 'conhost.exe'
+    $arg = "`"$(Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe')`" -NoProfile "
+    if ($FromGui) {
+        # Apply ran in the window: the test goes there too. Headless = no console behind it, not even a flash.
+        $arg = "--headless $arg-ExecutionPolicy Bypass -File `"$PSCommandPath`" -Gui -AfterRestart"
+    } else {
+        # Through conhost, the console does not take the blue scheme Windows keeps for powershell.exe.
+        $arg += "-NoExit -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Mode Test -AfterRestart"
+        if ($Ascii) { $arg += ' -Ascii' }
+    }
+    $action = New-ScheduledTaskAction -Execute $exe -Argument $arg -WorkingDirectory $Root
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
@@ -2038,6 +2125,23 @@ function Clear-StalePending {
 
 function Wait-Countdown([int]$Seconds) {
     # Lets the programs that start with Windows settle down. Any key starts right away.
+    if ($FromGui) {
+        # The window shows the seconds and has a "Start now" button, which writes a line here.
+        Write-Info "Waiting $Seconds s for the programs that start with Windows to settle down."
+        $buf = New-Object byte[] 64
+        $read = [Console]::OpenStandardInput().ReadAsync($buf, 0, $buf.Length)
+        for ($s = $Seconds; $s -gt 0; $s--) {
+            [Console]::Out.WriteLine("::nettune countdown $s")
+            if ($read.Wait(1000)) {
+                # End of input: the window is gone, nobody would see the test.
+                if ($read.Result -eq 0) { throw 'The window was closed.' }
+                Write-Info 'Starting now.'
+                break
+            }
+        }
+        [Console]::Out.WriteLine('::nettune countdown 0')
+        return
+    }
     $canKey = $true
     try {
         if ([Console]::IsInputRedirected) { $canKey = $false }
@@ -2332,8 +2436,25 @@ function Get-BackupProp($Obj, [string]$Name) {
     return $null
 }
 
+function Read-GuiAnswer([string]$Question) {
+    # Only with -FromGui. Straight to the console, so it stays out of the log. If the window is gone,
+    # ReadLine returns $null, which is never a yes.
+    [Console]::Out.WriteLine("::nettune $Question")
+    [Console]::Out.Flush()
+    return [string][Console]::In.ReadLine()
+}
+
+function Wait-GuiGo {
+    # Right before the first change. Until the window answers "go" it may stop this process; after it,
+    # it may not (the backup is written at the end).
+    if ($FromGui -and -not $WhatIfPreference -and (Read-GuiAnswer 'changing') -ne 'go') {
+        throw 'Stopped before changing anything.'
+    }
+}
+
 function Read-RestartAnswer {
     # "Restart now?" with No as the default. Without a console to answer, it is always No.
+    if ($FromGui) { return ((Read-GuiAnswer 'restart') -eq 'yes') }
     try { if ([Console]::IsInputRedirected) { return $false } } catch { }
     try { $ans = Read-Host "  Restart now? (y/N)" } catch { return $false }
     return ([string]$ans -match '^\s*[yYsS]')
@@ -2400,6 +2521,8 @@ function Invoke-Apply {
     $file = $null
     $toRestart = New-Object 'System.Collections.Generic.List[object]'
     $wifiGuids = New-Object 'System.Collections.Generic.List[string]'
+
+    Wait-GuiGo
 
     # The backup is saved in the finally block: if a tweak fails halfway, what was already changed is recorded.
     try {
@@ -2827,6 +2950,7 @@ function Invoke-Revert {
     }
     if (-not (Test-Path $file)) { throw "Backup not found: $file" }
 
+    Wait-GuiGo
     Write-Title 'Restoring backup'
     $data = Get-Content -Path $file -Raw -Encoding UTF8 | ConvertFrom-Json
     $created = if ($data.PSObject.Properties['Created']) { $data.Created } else { '?' }
@@ -3084,11 +3208,328 @@ function Invoke-Revert {
     Write-Box 'Backup restored' $lines 'DarkMagenta'
 }
 
+# ---------------------------------------------------------------- window (-Gui)
+
+# The window has no logic of its own: it runs this same script in another process (-FromGui), shows
+# its output and answers its questions through stdin.
+
+$GuiXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NetTune" Width="1120" Height="760" MinWidth="860" MinHeight="520" WindowStartupLocation="CenterScreen"
+        Background="#0a0506" Foreground="#f6eeee" FontFamily="Inter Tight, Segoe UI" FontSize="14" UseLayoutRounding="True">
+  <Window.Resources>
+    <Style TargetType="Button">
+      <Setter Property="Foreground" Value="#f6eeee"/><Setter Property="Background" Value="#1d1113"/>
+      <Setter Property="BorderBrush" Value="#3a2a2c"/><Setter Property="Padding" Value="20,9"/>
+      <Setter Property="Margin" Value="0,0,10,0"/><Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="Medium"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+        <Border x:Name="b" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="19" Padding="{TemplateBinding Padding}">
+          <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#ff3b41"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="b" Property="BorderBrush" Value="#f6eeee"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter TargetName="b" Property="Opacity" Value="0.35"/></Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Tick" TargetType="ToggleButton">
+      <Setter Property="Foreground" Value="#c9bfbf"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="0,0,18,0"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+        <StackPanel Orientation="Horizontal" Background="Transparent">
+          <Border x:Name="o" Width="16" Height="16" CornerRadius="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" BorderThickness="1" BorderBrush="#6b5a5c" Background="#120809" VerticalAlignment="Center">
+            <Border x:Name="i" Margin="3" CornerRadius="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}" Background="#ff3b41" Visibility="Hidden"/></Border>
+          <ContentPresenter Margin="8,0,0,0" VerticalAlignment="Center"/></StackPanel>
+        <ControlTemplate.Triggers>
+          <Trigger Property="IsChecked" Value="True"><Setter TargetName="i" Property="Visibility" Value="Visible"/></Trigger>
+          <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="o" Property="BorderBrush" Value="#ff3b41"/></Trigger>
+          <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="o" Property="BorderBrush" Value="#f6eeee"/></Trigger>
+          <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+        </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="CheckBox" BasedOn="{StaticResource Tick}"><Setter Property="Tag"><Setter.Value><CornerRadius>4</CornerRadius></Setter.Value></Setter></Style>
+    <Style TargetType="RadioButton" BasedOn="{StaticResource Tick}"><Setter Property="Tag"><Setter.Value><CornerRadius>8</CornerRadius></Setter.Value></Setter></Style>
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="10"/><Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
+        <Track x:Name="PART_Track" IsDirectionReversed="True"><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb">
+          <Border Background="#3a2a2c" CornerRadius="5" Margin="2,0"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb></Track>
+      </ControlTemplate></Setter.Value></Setter>
+
+    </Style>
+  </Window.Resources>
+  <DockPanel Margin="24,18,24,14">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,16">
+      <TextBlock x:Name="Who" DockPanel.Dock="Right" VerticalAlignment="Bottom" Foreground="#8f8384" FontSize="12"/>
+      <TextBlock FontSize="26" FontWeight="SemiBold"><Run Text="Net"/><Run Text="Tune" Foreground="#ff3b41"/><Run x:Name="Ver" FontSize="13" FontWeight="Normal" Foreground="#8f8384"/></TextBlock>
+    </DockPanel>
+    <WrapPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+      <Button x:Name="BtnTest" Content="Test" ToolTip="Measure only, changes nothing"/>
+      <Button x:Name="BtnDry" Content="Dry run" ToolTip="Show what Apply would change, without changing anything"/>
+      <Button x:Name="BtnApply" Content="Apply" Background="#ff3b41" BorderBrush="#ff3b41" Foreground="#0a0506" FontWeight="SemiBold" ToolTip="Back up, apply the tweaks, measure again"/>
+      <Button x:Name="BtnRevert" Content="Revert" ToolTip="Undo everything from the latest backup"/>
+    </WrapPanel>
+    <WrapPanel x:Name="Options" DockPanel.Dock="Top" Margin="0,0,0,16">
+      <CheckBox x:Name="NoTcp" Content="Skip the TCP set (-NoTcp)"/>
+      <CheckBox x:Name="NoMtu" Content="Skip the MTU test (-NoMtu)"/>
+      <TextBlock Text="DNS" Foreground="#8f8384" Margin="10,0,12,0" VerticalAlignment="Center"/>
+      <RadioButton x:Name="DnsAuto" GroupName="Dns" Content="Auto" IsChecked="True"/>
+      <RadioButton x:Name="DnsCloudflare" GroupName="Dns" Content="Cloudflare"/>
+      <RadioButton x:Name="DnsKeep" GroupName="Dns" Content="Keep"/>
+    </WrapPanel>
+    <DockPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+      <Button x:Name="BtnBackups" DockPanel.Dock="Right" Content="Open backups" Padding="14,6" Margin="10,0,0,0" FontSize="12"/>
+      <Button x:Name="BtnLogs" DockPanel.Dock="Right" Content="Open logs" Padding="14,6" Margin="10,0,0,0" FontSize="12"/>
+      <Button x:Name="BtnNow" DockPanel.Dock="Right" Content="Start now" Padding="14,6" Margin="10,0,0,0" FontSize="12" BorderBrush="#ff3b41" Visibility="Collapsed"/>
+      <Ellipse x:Name="Dot" Width="9" Height="9" Fill="#6b5a5c" VerticalAlignment="Center"/>
+      <TextBlock x:Name="Status" Text="Ready" Margin="10,0,0,0" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+    </DockPanel>
+    <Border Background="#120809" BorderBrush="#2a1c1e" BorderThickness="1" CornerRadius="10" Padding="6">
+      <RichTextBox x:Name="Out" IsReadOnly="True" Background="Transparent" Foreground="#c9bfbf" BorderThickness="0" FontFamily="JetBrains Mono, Consolas"
+                   FontSize="13" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Output"/>
+    </Border>
+  </DockPanel>
+</Window>
+'@
+
+# Output arrives on thread-pool threads, where PowerShell cannot run script blocks. This only queues
+# the lines; a Dispatcher timer shows them.
+$GuiCode = @'
+using System;
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+public class NetTuneRun {
+    public readonly ConcurrentQueue<string> Lines = new ConcurrentQueue<string>();
+    public readonly Process P = new Process();
+    int open = 2;
+    public bool Eof { get { return open <= 0; } }
+    void Got(object s, DataReceivedEventArgs e) {
+        if (e.Data == null) System.Threading.Interlocked.Decrement(ref open); else Lines.Enqueue(e.Data);
+    }
+    public void Start(ProcessStartInfo i) {
+        P.StartInfo = i; P.OutputDataReceived += Got; P.ErrorDataReceived += Got;
+        P.Start(); P.BeginOutputReadLine(); P.BeginErrorReadLine();
+    }
+    public bool Say(string t) {
+        try { P.StandardInput.WriteLine(t); P.StandardInput.Flush(); return true; } catch (Exception) { return false; }
+    }
+    [DllImport("kernel32.dll")] public static extern int GetOEMCP();
+    [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int size);
+}
+'@
+
+function Show-Gui {
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
+    Add-Type -TypeDefinition $GuiCode
+    $script:W = [Windows.Markup.XamlReader]::Parse($GuiXaml)
+    # Run = the process; Changing = it was told to go ahead and change settings; Dialog = a question is open.
+    $script:S = @{ Run = $null; Name = ''; Changing = $false; Dialog = $false; Ask = $null; CloseAfter = $false
+                   Restarting = $false; Wait = 0; Clock = $null; ExitAt = $null; Admin = (Test-IsAdmin) }
+    $W.FindName('Ver').Text = "  $Version"
+    $W.FindName('Who').Text = if ($S.Admin) { 'Administrator' } else { 'Not administrator: Apply and Revert will ask' }
+    $W.FindName('Out').Document.Blocks.Clear()
+    $script:Para = New-Object Windows.Documents.Paragraph
+    $W.FindName('Out').Document.Blocks.Add($Para)
+    Add-GuiLine 'Test only measures. Dry run shows what Apply would change. Neither changes anything.'
+
+    $W.FindName('BtnTest').Add_Click({ Start-GuiRun 'Test' @('-Mode', 'Test') })
+    $W.FindName('BtnDry').Add_Click({ Start-GuiRun 'Dry run' @('-Mode', 'Apply', '-WhatIf') })
+    $W.FindName('BtnApply').Add_Click({ if (Confirm-GuiAdmin) { Start-GuiRun 'Apply' @('-Mode', 'Apply') } })
+    $W.FindName('BtnRevert').Add_Click({
+        if ((Confirm-GuiAdmin) -and (Show-GuiQuestion 'Undo everything from the latest backup?')) { Start-GuiRun 'Revert' @('-Mode', 'Revert') }
+    })
+    $W.FindName('BtnNow').Add_Click({ if ($S.Run) { [void]$S.Run.Say('now'); $W.FindName('BtnNow').IsEnabled = $false } })
+    $W.FindName('BtnLogs').Add_Click({ Open-GuiFolder $LogDir })
+    $W.FindName('BtnBackups').Add_Click({ Open-GuiFolder $BackupDir })
+    $W.Add_SourceInitialized({
+        $on = 1
+        try { [void][NetTuneRun]::DwmSetWindowAttribute((New-Object Windows.Interop.WindowInteropHelper($W)).Handle, 20, [ref]$on, 4) } catch { }
+    })
+    $W.Add_Closing({ if (-not (Confirm-GuiClose)) { $_.Cancel = $true } })
+
+    $script:Timer = New-Object Windows.Threading.DispatcherTimer
+    $Timer.Interval = [timespan]::FromMilliseconds(60)
+    $Timer.Add_Tick({ Update-Gui })
+    $Timer.Start()
+    if ($AfterRestart) {
+        $W.Add_ContentRendered({
+            # Opened by the task at logon: in front once, without staying on top.
+            $W.Topmost = $true; [void]$W.Activate(); $W.Topmost = $false
+            Start-GuiRun 'Test after the restart' @('-Mode', 'Test', '-AfterRestart')
+        })
+    }
+    [void]$W.ShowDialog()
+    $Timer.Stop()
+}
+
+function Add-GuiLine([string]$Text) {
+    $color = switch -Regex ($Text) {
+        '^\s*-- '                  { '#f6eeee'; break }
+        '^\s*(x |\|? ?x )|ERROR'   { '#ff6b70'; break }
+        '^\s*\|? ?! '              { '#f2b84b'; break }
+        '^\s*\|? ?\+ '             { '#6fd08c'; break }
+        '^\s*(\+-|\||-{5,})'       { '#a89c9d'; break }
+        default                    { '#c9bfbf' }
+    }
+    $r = New-Object Windows.Documents.Run($Text)
+    $r.Foreground = $color
+    $Para.Inlines.Add($r)
+    $Para.Inlines.Add((New-Object Windows.Documents.LineBreak))
+}
+
+function Set-GuiStatus([string]$Text, [string]$Color) {
+    $W.FindName('Status').Text = $Text
+    $W.FindName('Dot').Fill = $Color
+}
+
+function Set-GuiEnabled([bool]$On) {
+    foreach ($n in 'BtnTest', 'BtnDry', 'BtnApply', 'BtnRevert', 'Options') { $W.FindName($n).IsEnabled = $On }
+}
+
+function Show-GuiQuestion([string]$Text) {
+    # The timer keeps running behind a message box: Dialog stops it from asking or answering anything else.
+    $S.Dialog = $true
+    try { return ([Windows.MessageBox]::Show($W, $Text, 'NetTune', 'YesNo', 'Question', 'No') -eq 'Yes') }
+    finally { $S.Dialog = $false }
+}
+
+function Confirm-GuiAdmin {
+    if ($S.Admin) { return $true }
+    if (-not (Show-GuiQuestion "This needs administrator rights.`n`nOpen NetTune again as administrator?")) { return $false }
+    try {
+        Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Gui"
+        $W.Close()
+    } catch { Add-GuiLine '! Administrator rights were not granted.' }
+    return $false
+}
+
+function Open-GuiFolder([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        try { New-Item -ItemType Directory -Path $Path -ErrorAction Stop | Out-Null }
+        catch { Add-GuiLine "! $Path does not exist yet (creating it needs administrator rights)."; return }
+    }
+    Start-Process explorer.exe -ArgumentList "`"$Path`""
+}
+
+function Start-GuiRun([string]$Name, [string[]]$What) {
+    if ($S.Run) { return }
+    $opt = @($What)
+    if ($Name -in 'Test', 'Dry run', 'Apply') {
+        if ($W.FindName('NoMtu').IsChecked) { $opt += '-NoMtu' }
+        if ($W.FindName('DnsKeep').IsChecked) { $opt += '-Dns', 'Keep' }
+        elseif ($W.FindName('DnsCloudflare').IsChecked) { $opt += '-Dns', 'Cloudflare' }
+        if ($W.FindName('NoTcp').IsChecked) { $opt += '-NoTcp' }
+    }
+    $i = New-Object Diagnostics.ProcessStartInfo
+    $i.FileName = 'powershell.exe'
+    $i.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" $($opt -join ' ') -Ascii -FromGui"
+    $i.WorkingDirectory = $Root
+    $i.UseShellExecute = $false
+    $i.CreateNoWindow = $true
+    $i.RedirectStandardInput = $true
+    $i.RedirectStandardOutput = $true
+    $i.RedirectStandardError = $true
+    # A new hidden console uses the OEM code page.
+    $enc = [Text.Encoding]::GetEncoding([NetTuneRun]::GetOEMCP())
+    $i.StandardOutputEncoding = $enc
+    $i.StandardErrorEncoding = $enc
+    # Started from PowerShell 7, 5.1 would inherit the module path of 7.
+    if ($PSVersionTable.PSVersion.Major -gt 5) { $i.EnvironmentVariables.Remove('PSModulePath') }
+
+    $Para.Inlines.Clear()
+    $S.Name = $Name; $S.Changing = $false; $S.Ask = $null; $S.ExitAt = $null; $S.Wait = 0
+    $run = New-Object NetTuneRun
+    try { $run.Start($i) }
+    catch { Set-GuiStatus "Error: $($_.Exception.Message)" '#ff3b41'; return }
+    $S.Run = $run
+    $S.Clock = [Diagnostics.Stopwatch]::StartNew()
+    Set-GuiEnabled $false
+}
+
+function Update-Gui {
+    $run = $S.Run
+    if (-not $run) { return }
+    $box = $W.FindName('Out')
+    $atEnd = ($box.VerticalOffset + $box.ViewportHeight) -ge ($box.ExtentHeight - 40)
+    $line = ''
+    $any = $false
+    while ($run.Lines.TryDequeue([ref]$line)) {
+        if ($line -match '^::nettune (changing|restart)$') { $S.Ask = $Matches[1] }
+        elseif ($line -match '^::nettune countdown (\d+)$') {
+            $S.Wait = [int]$Matches[1]
+            $W.FindName('BtnNow').Visibility = if ($S.Wait -gt 0) { 'Visible' } else { 'Collapsed' }
+        }
+        else { Add-GuiLine $line; $any = $true }
+    }
+    if ($any -and $atEnd) { $box.ScrollToEnd() }
+
+    if ($S.Ask -and -not $S.Dialog) {
+        $ask = $S.Ask
+        $S.Ask = $null
+        if ($ask -eq 'changing') {
+            $S.Changing = $true
+            [void]$run.Say('go')
+        } else {
+            $yes = Show-GuiQuestion "Apply is done. Some changes only take effect after a restart.`n`nRestart the PC now? NetTune will run the test by itself after you log in."
+            if ($yes) { $S.Restarting = $true }
+            [void]$run.Say($(if ($yes) { 'yes' } else { 'no' }))
+        }
+    }
+
+    $t = '{0}:{1:00}' -f [int][math]::Floor($S.Clock.Elapsed.TotalMinutes), $S.Clock.Elapsed.Seconds
+    if (-not $run.P.HasExited -and $S.Wait -gt 0) { Set-GuiStatus "Starting the test in $($S.Wait) s" '#f2b84b'; return }
+    if (-not $run.P.HasExited) { Set-GuiStatus "Running: $($S.Name)  $t" '#f2b84b'; return }
+    # Exited: wait for the last lines (at most 2 s, something else could hold the pipe open).
+    if (-not $S.ExitAt) { $S.ExitAt = Get-Date }
+    if (($run.Lines.Count -gt 0) -or (-not $run.Eof -and ((Get-Date) - $S.ExitAt).TotalSeconds -lt 2)) { return }
+    if ($S.Dialog) { return }
+    $S.Run = $null
+    $S.Changing = $false
+    Set-GuiEnabled $true
+    $W.FindName('BtnNow').Visibility = 'Collapsed'
+    if ($run.P.ExitCode -eq 0) { Set-GuiStatus "Finished: $($S.Name)  $t" '#6fd08c' }
+    else { Set-GuiStatus "Error: $($S.Name) ended with code $($run.P.ExitCode), see the output  $t" '#ff3b41' }
+    if ($S.CloseAfter) { $W.Close() }
+}
+
+function Confirm-GuiClose {
+    if (-not $S.Run -or $S.Restarting) { return $true }
+    if (-not $S.Changing) {
+        if (-not (Show-GuiQuestion "$($S.Name) is still running.`n`nStop it and close?")) { return $false }
+        if (-not $S.Run) { return $true }
+        # The script changes nothing until this window answers "go", so stopping it here is safe.
+        if (-not $S.Changing) {
+            try { if (-not $S.Run.P.HasExited) { $S.Run.P.Kill() } } catch { }
+            $S.Run = $null
+            # Killed after the task was deleted: the saved "before" would never be used.
+            if ($AfterRestart -and (Test-Path $PendingFile) -and -not (Get-NetTuneTask $AfterTask)) { Remove-Item $PendingFile -Force -ErrorAction SilentlyContinue }
+            return $true
+        }
+    }
+    $S.CloseAfter = Show-GuiQuestion "$($S.Name) is changing network settings. Stopping now could leave them half done and without a backup, so it has to finish.`n`nClose this window when it finishes?"
+    return ($S.CloseAfter -and -not $S.Run)
+}
+
 # ---------------------------------------------------------------- main
 
-if (-not (Test-Path $LogDir)) { New-Item -ItemType Directory -Path $LogDir -WhatIf:$false | Out-Null }
+if ($Gui) {
+    # Exit code 2 = the window could not open (run.ps1 then opens the menu).
+    try { Show-Gui; exit 0 }
+    catch {
+        Write-Host "  The window failed: $($_.Exception.Message)" -ForegroundColor Red
+        # After a restart nobody would see that: the test runs in a console instead.
+        if ($AfterRestart -and (Get-NetTuneTask $AfterTask)) {
+            Start-Process (Join-Path ([Environment]::SystemDirectory) 'conhost.exe') -ArgumentList "`"$(Join-Path $PSHOME 'powershell.exe')`" -NoProfile -NoExit -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Mode Test -AfterRestart"
+        }
+        exit 2
+    }
+}
+
+# Without admin the folder may be read-only (the one-liner installs to Program Files): it runs, with no log.
+if (-not (Test-Path $LogDir)) { try { New-Item -ItemType Directory -Path $LogDir -WhatIf:$false -ErrorAction Stop | Out-Null } catch { } }
 $transcript = Join-Path $LogDir "nettune-$Mode-$Stamp.log"
 try { Start-Transcript -Path $transcript -WhatIf:$false -ErrorAction Stop | Out-Null } catch { $transcript = $null }
+# In a folder it cannot write to, Start-Transcript may fail without an error.
+if ($transcript -and -not (Test-Path -LiteralPath $transcript)) { $transcript = $null }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 
 try {
@@ -3156,6 +3597,7 @@ try {
     Write-Host ''
     Write-Seg "  Finished in $took" DarkGray
     if ($transcript) { Write-Seg "  $($G.Dot)  log: logs\$(Split-Path $transcript -Leaf)" DarkGray }
+    else { Write-Seg "  $($G.Dot)  no log saved (cannot write to this folder)" DarkGray }
     Write-Host ''
     Write-Host ''
     # Only after the log is closed, so it is complete.

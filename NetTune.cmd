@@ -62,16 +62,18 @@ echo   2  Apply -WhatIf   dry run: shows what would change
 echo   3  Apply           back up, apply the tweaks, measure again
 echo   4  Revert          undo everything from the latest backup
 echo   5  Advanced        Apply with -NoTcp / -NoMtu / -Dns Keep
+echo   6  Window          open the visual interface
 echo   0  Exit
 echo.
-choice /c 123450 /n /m "  Choose 1-5 or 0: "
+choice /c 1234560 /n /m "  Choose 1-6 or 0: "
 set "NT_KEY=%errorlevel%"
 if "%NT_KEY%"=="1" call :run -Mode Test
 if "%NT_KEY%"=="2" call :run -Mode Apply -WhatIf
 if "%NT_KEY%"=="3" call :needadmin && call :run -Mode Apply
 if "%NT_KEY%"=="4" call :needadmin && call :run -Mode Revert
 if "%NT_KEY%"=="5" call :advanced
-if "%NT_KEY%"=="6" goto :quit
+if "%NT_KEY%"=="6" start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%NT_PS1%" -Gui
+if "%NT_KEY%"=="7" goto :quit
 if "%NT_KEY%"=="0" goto :quit
 if defined NT_QUIT goto :quit
 goto :menu
