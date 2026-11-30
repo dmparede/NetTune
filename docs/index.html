@@ -507,6 +507,11 @@ footer{position:relative;margin-top:clamp(96px,12vw,160px);overflow:hidden}
       <p class="lbl">08 · Usage</p>
       <h2>Double-click. Or four <em class="s">commands.</em></h2>
     </div>
+    <div class="terminal glass" id="run" data-r style="margin-bottom:56px">
+      <div class="tbar"><i></i><i></i><i></i><span>Run it with one command</span></div>
+      <div class="cmd"><div><div class="c"># Paste it in PowerShell. It asks for admin by itself</div><pre><b>PS&gt;</b> irm https://dmparede.github.io/NetTune/run.ps1 | iex</pre></div><button class="copy" data-copy="irm https://dmparede.github.io/NetTune/run.ps1 | iex" aria-label="Copy the one-line command"></button></div>
+      <div class="cmd"><div><div class="c">Downloads the latest release to %ProgramFiles%\NetTune, checks its SHA256 and opens NetTune. Backups and logs stay in that folder. <a class="link" href="https://dmparede.github.io/NetTune/run.ps1">Read run.ps1 before running it <span aria-hidden="true">↗</span></a></div></div></div>
+    </div>
     <div class="usage">
       <div class="notes">
         <p class="note" data-r style="--i:0"><b>Double-click NetTune.cmd</b>Save <code>NetTune.cmd</code> and <code>NetTune.ps1</code> in the same folder and double-click <code>NetTune.cmd</code>. It asks for admin and shows a menu with the four commands below, plus Apply with <code>-NoTcp</code> / <code>-NoMtu</code> / <code>-Dns Keep</code>.</p>

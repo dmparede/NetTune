@@ -93,6 +93,18 @@ Both are in the backup. Revert removes the task and deletes the values, includin
 
 ## How to use
 
+### Run it with one command
+
+Open PowerShell (no need for admin, it asks) and paste:
+
+```powershell
+irm https://dmparede.github.io/NetTune/run.ps1 | iex
+```
+
+It asks for administrator rights, downloads `NetTune.ps1` and `NetTune.cmd` from the [latest release](https://github.com/dmparede/NetTune/releases/latest) to **`%ProgramFiles%\NetTune`** (a folder only administrators can write to, because NetTune runs elevated from it), checks their SHA256 against the release's `SHA256SUMS.txt` (if they don't match, it stops and runs nothing) and opens NetTune. The next time it only downloads what changed. The folder is fixed because the backups, the logs and the scheduled tasks live there: don't delete it before a Revert. If you say no to the administrator prompt, it only opens a copy that is already installed and up to date.
+
+Running code straight from the internet is a matter of trust: [read run.ps1 first](https://dmparede.github.io/NetTune/run.ps1) ([source](docs/run.ps1)). The SHA256 catches damaged or mismatched downloads; since both come from the same release, it can't protect you if the GitHub account itself were compromised.
+
 ### The easy way: double-click NetTune.cmd
 
 1. Download `NetTune.zip` from the [latest release](https://github.com/dmparede/NetTune/releases/latest) and extract it, or download **both** `NetTune.cmd` and `NetTune.ps1` and save them **in the same folder** (any folder works, spaces and accents included).
